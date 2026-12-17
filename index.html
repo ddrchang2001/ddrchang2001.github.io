@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>位置分享邀請</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px 40px;
+    font-family: -apple-system, "PingFang TC", "Microsoft JhengHei", sans-serif;
+    background: #f2f7f8; color: #12303a; line-height: 1.6;
+  }
+  .card {
+    max-width: 480px; margin: 0 auto; background: #fff; border-radius: 16px;
+    padding: 24px 20px; box-shadow: 0 2px 12px rgba(0,0,0,.08);
+  }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  .pin { font-size: 44px; text-align: center; margin-bottom: 8px; }
+  .who { font-size: 18px; font-weight: 600; }
+  ul { padding-left: 20px; margin: 12px 0; }
+  button {
+    display: block; width: 100%; min-height: 52px; margin-top: 12px;
+    font-size: 17px; border: 0; border-radius: 12px; cursor: pointer;
+  }
+  .consent { background: #0097a7; color: #fff; font-weight: 700; }
+  .decline, .stop { background: #e8eef0; color: #12303a; }
+  button:disabled { opacity: .45; }
+  #status {
+    margin-top: 16px; padding: 12px; border-radius: 10px;
+    background: #eef6f7; font-size: 15px; white-space: pre-line;
+  }
+  .small { font-size: 13px; color: #5a737c; margin-top: 16px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="pin">📍</div>
+  <h1>位置分享邀請</h1>
+  <div id="main">
+    <p class="who" id="who">載入中…</p>
+    <ul>
+      <li id="durationLine"></li>
+      <li>按下「同意」後，瀏覽器會詢問是否允許定位；允許後你的位置才會傳送給邀請你的人。</li>
+      <li>隨時可以按「停止分享」或直接關閉這個網頁，分享就會結束。</li>
+      <li>按下「拒絕」不會傳送任何位置。</li>
+      <li id="expiryLine"></li>
+    </ul>
+    <button class="consent" id="consentBtn">同意分享我的位置</button>
+    <button class="decline" id="declineBtn">拒絕</button>
+    <button class="stop" id="stopBtn" hidden>停止分享</button>
+  </div>
+  <div id="status" hidden></div>
+  <p class="small">這個頁面不需要安裝任何 App。你的位置只會傳給邀請你的人，用於這次分享。</p>
+</div>
+<script>
+"use strict";
+
+// ---- 純函式（可被 node 測試）----
+function parseParams(hash) {
+  var q = new URLSearchParams(String(hash || "").replace(/^#/, ""));
+  return {
+    t: q.get("t") || "",
+    k: q.get("k") || "",
+    n: q.get("n") || "",
+    d: parseInt(q.get("d") || "0", 10) || 0,
+    exp: parseInt(q.get("exp") || "0", 10) || 0
+  };
+}
+
+function validParams(p) {
+  return /^locinv-[0-9a-f]{40}$/.test(p.t) && /^[0-9a-f]{32}$/.test(p.k);
+}
+
+function hexToBytes(hex) {
+  var out = new Uint8Array(hex.length / 2);
+  for (var i = 0; i < out.length; i++)
+    out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+// JSON -> UTF-8 -> XOR key -> base64（與 App 端 DecodePayload 對應）
+function encodePayload(obj, keyHex) {
+  var bytes = new TextEncoder().encode(JSON.stringify(obj));
+  var key = hexToBytes(keyHex);
+  var bin = "";
+  for (var i = 0; i < bytes.length; i++)
+    bin += String.fromCharCode(bytes[i] ^ key[i % key.length]);
+  return btoa(bin);
+}
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  var R = 6371000, rad = Math.PI / 180;
+  var dLat = (lat2 - lat1) * rad, dLng = (lng2 - lng1) * rad;
+  var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(lat1 * rad) * Math.cos(lat2 * rad) *
+          Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+function durationText(d) {
+  if (!d || d <= 0) return "只分享一次你目前的位置";
+  if (d < 60) return "同意後分享你的位置 " + d + " 分鐘";
+  return "同意後分享你的位置 " + (d / 60) + " 小時";
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { parseParams: parseParams, validParams: validParams,
+                     encodePayload: encodePayload, haversineMeters: haversineMeters,
+                     durationText: durationText, hexToBytes: hexToBytes };
+}
+
+// ---- 頁面邏輯 ----
+if (typeof document !== "undefined" && document.getElementById) {
+  (function init() {
+    var p = parseParams(location.hash);
+    var who = document.getElementById("who");
+    var status = document.getElementById("status");
+    var consentBtn = document.getElementById("consentBtn");
+    var declineBtn = document.getElementById("declineBtn");
+    var stopBtn = document.getElementById("stopBtn");
+    var watchId = null, sharing = false, finished = false;
+    var lastSentAt = 0, lastLat = null, lastLng = null, stopTimer = null;
+
+    function showStatus(text) {
+      status.hidden = false;
+      status.textContent = text;
+    }
+    function setButtons(state) {
+      consentBtn.hidden = state !== "ask";
+      declineBtn.hidden = state !== "ask";
+      stopBtn.hidden = state !== "sharing";
+    }
+
+    if (!validParams(p)) {
+      who.textContent = "這個邀請連結不完整或已損壞。";
+      document.getElementById("durationLine").textContent =
+        "請確認連結是否完整，或請邀請你的人重新傳送。";
+      consentBtn.disabled = true;
+      declineBtn.disabled = true;
+      return;
+    }
+
+    if (/Line\//i.test(navigator.userAgent || "")) {
+      showStatus("提醒：你正在 LINE 內建瀏覽器開啟，LINE 可能不允許網頁定位。\n" +
+                 "若按下同意後無法定位，請點右上角選單，改用 Safari 或 Chrome 開啟這個連結。");
+    }
+
+    var sender = p.n || "有人";
+    who.textContent = sender + " 想請你分享位置給他。";
+    document.getElementById("durationLine").textContent = durationText(p.d) + "。";
+    if (p.exp > 0) {
+      var expDate = new Date(p.exp * 1000);
+      document.getElementById("expiryLine").textContent =
+        "這個連結有效至 " + expDate.toLocaleString("zh-TW") + "。";
+      if (Date.now() / 1000 > p.exp) {
+        showStatus("這個邀請連結已過期，無法再分享。\n如需分享，請請對方重新傳送邀請。");
+        consentBtn.disabled = true;
+        declineBtn.disabled = true;
+        return;
+      }
+    }
+
+    function post(type, extra) {
+      var payload = { type: type, ts: Math.floor(Date.now() / 1000) };
+      if (extra) for (var key in extra) payload[key] = extra[key];
+      return fetch("https://ntfy.sh/" + p.t, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: encodePayload(payload, p.k),
+        keepalive: true
+      }).catch(function () { /* 網路失敗時由狀態文字提示使用者 */ });
+    }
+
+    function endSharing(message, notifyType) {
+      if (finished) return;
+      finished = true;
+      sharing = false;
+      if (watchId !== null && navigator.geolocation)
+        navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      if (stopTimer) clearTimeout(stopTimer);
+      setButtons("done");
+      showStatus(message);
+      if (notifyType) post(notifyType);
+    }
+
+    declineBtn.addEventListener("click", function () {
+      endSharing("你已拒絕分享。\n沒有傳送任何位置，可以關閉這個頁面了。", "declined");
+    });
+
+    stopBtn.addEventListener("click", function () {
+      endSharing("已停止分享。\n對方不會再收到你的新位置，可以關閉這個頁面了。", "stopped");
+    });
+
+    consentBtn.addEventListener("click", function () {
+      if (!navigator.geolocation) {
+        showStatus("這個瀏覽器不支援定位，無法分享位置。\n請改用手機的 Safari 或 Chrome 開啟連結。");
+        return;
+      }
+      consentBtn.disabled = true;
+      declineBtn.disabled = true;
+      showStatus("正在取得你的位置…\n瀏覽器詢問時，請按「允許」。");
+
+      // 自動停止：分享時長到，或連結到期，先到者為準
+      var nowSec = Date.now() / 1000;
+      var limitSec = p.d > 0 ? nowSec + p.d * 60 : Infinity;
+      if (p.exp > 0) limitSec = Math.min(limitSec, p.exp);
+      if (isFinite(limitSec)) {
+        stopTimer = setTimeout(function () {
+          endSharing("分享時間已到，已自動停止分享。\n可以關閉這個頁面了。", "stopped");
+        }, Math.max(0, (limitSec - nowSec) * 1000));
+      }
+
+      watchId = navigator.geolocation.watchPosition(function (pos) {
+        var lat = pos.coords.latitude, lng = pos.coords.longitude;
+        var acc = Math.round(pos.coords.accuracy || 0);
+        var now = Date.now();
+        var moved = lastLat === null ? Infinity
+          : haversineMeters(lastLat, lastLng, lat, lng);
+        // 節流：至少間隔 10 秒，或移動超過 25 公尺才再傳
+        if (sharing && now - lastSentAt < 10000 && moved <= 25) return;
+        sharing = true;
+        lastSentAt = now; lastLat = lat; lastLng = lng;
+        setButtons("sharing");
+        if (p.d <= 0) {
+          post("loc", { lat: lat, lng: lng, acc: acc }).then(function () {
+            endSharing("已分享你目前的位置一次給 " + sender + "。\n分享已結束，可以關閉這個頁面了。",
+                       "stopped");
+          });
+        } else {
+          post("loc", { lat: lat, lng: lng, acc: acc });
+          showStatus("正在分享位置給 " + sender + "…\n精確度約 " + acc + " 公尺。\n" +
+                     "按「停止分享」或關閉這個頁面即可結束。");
+        }
+      }, function (err) {
+        if (err && err.code === 1) {
+          endSharing("你拒絕了定位權限，所以沒有分享任何位置。\n\n" +
+                     "若想分享，請重新開啟連結並在瀏覽器詢問時按「允許」。\n" +
+                     "iPhone：設定 → 隱私權與安全性 → 定位服務 → Safari 網站，選「使用 App 期間」。\n" +
+                     "Android Chrome：點網址列旁的鎖頭 → 權限 → 位置，選「允許」。",
+                     "declined");
+        } else {
+          showStatus("暫時取得不到你的位置（訊號不佳）。\n請到戶外或窗邊稍等，頁面會自動重試；" +
+                     "也可以按「停止分享」結束。");
+          setButtons("sharing");
+          sharing = true;
+        }
+      }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
+    });
+
+    window.addEventListener("beforeunload", function () {
+      if (sharing && !finished && navigator.sendBeacon) {
+        var payload = { type: "stopped", ts: Math.floor(Date.now() / 1000) };
+        navigator.sendBeacon("https://ntfy.sh/" + p.t,
+          new Blob([encodePayload(payload, p.k)], { type: "text/plain" }));
+      }
+    });
+  })();
+}
+</script>
+</body>
+</html>
